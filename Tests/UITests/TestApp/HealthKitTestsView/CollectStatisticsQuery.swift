@@ -64,7 +64,8 @@ struct CollectStatisticsQueryView: View {
                     }
                 }
             }
-            if let heartRateState = viewModel.hourlyHeartRateState.first {
+            // The most recent hour, which contains the sample the UI test just added; earlier hours may hold heart rate data from other apps.
+            if let heartRateState = viewModel.hourlyHeartRateState.last {
                 Section("Heart Rate Stats for \(heartRateState.startDate.formatted(.iso8601))") {
                     makeRow(title: "Average", hkQuantity: heartRateState.averageQuantity())
                     makeRow(title: "Minimum", hkQuantity: heartRateState.minimumQuantity())
