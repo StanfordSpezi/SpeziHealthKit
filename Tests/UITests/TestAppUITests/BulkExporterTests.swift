@@ -101,6 +101,8 @@ final class BulkExporterTests: SpeziHealthKitTests {
         
         try launchAndHandleInitialStuff(app, resetEverything: false, deleteAllHealthData: false)
         app.buttons["Bulk Exporter"].tap()
+        // The view counts the testing samples asynchronously when it appears.
+        XCTAssert(app.waitForNonzeroTestingSamples(timeout: 30))
         XCTAssertEqual(try XCTUnwrap(app.numExportedSamples), 0)
         XCTAssertGreaterThan(try XCTUnwrap(app.numTestingSamples), 0)
         
@@ -122,5 +124,10 @@ extension XCUIApplication {
     var numTestingSamples: Int? {
         let value = self.staticTexts.matching(NSPredicate(format: "label MATCHES '# Expected Samples, .*'")).firstMatch.value
         return (value as? String).flatMap(Int.init)
+    }
+    
+    /// Waits until the Bulk Exporter view shows a nonzero number of expected samples.
+    func waitForNonzeroTestingSamples(timeout: TimeInterval) -> Bool {
+        staticTexts.matching(NSPredicate(format: "label MATCHES '# Expected Samples, [1-9].*'")).firstMatch.waitForExistence(timeout: timeout)
     }
 }
