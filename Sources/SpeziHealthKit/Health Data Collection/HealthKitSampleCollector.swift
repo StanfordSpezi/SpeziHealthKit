@@ -319,11 +319,12 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
         previousAnchor: QueryAnchor,
         newAnchor: QueryAnchor
     ) async throws -> BatchOutcome {
-        if !deleted.isEmpty {
-            try await standard.handleDeletedObjects(deleted, ofType: sampleType)
-        }
+        // We deliver the additions first, so that if a sample is part of both, it ends up being deleted.
         if !added.isEmpty {
             try await standard.handleNewSamples(added, ofType: sampleType)
+        }
+        if !deleted.isEmpty {
+            try await standard.handleDeletedObjects(deleted, ofType: sampleType)
         }
         // `resetSampleCollection(for:)` stops the collector before it clears the anchor. Since there is no suspension point
         // between this check and the write, and both happen on the main actor, a reset can't slip in between.

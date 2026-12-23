@@ -43,6 +43,8 @@ public import Spezi
 /// SpeziHealthKit keeps track of which HealthKit changes it already delivered to your standard using a persisted query anchor.
 /// The anchor is only advanced once both handlers have returned successfully for a batch.
 ///
+/// If a batch contains both new samples and deleted objects, ``handleNewSamples(_:ofType:)`` is called first.
+///
 /// If your standard is unable to store a batch (e.g., because of a network or disk error), throw an error from the handler.
 /// The batch is then treated as not stored, the anchor is not advanced, and the same changes will be delivered again later:
 /// - for foreground collection, the collection is restarted from the last persisted anchor after a backoff delay;
@@ -56,6 +58,9 @@ public import Spezi
 /// Since a batch may be delivered more than once (e.g., if a handler stored some of the samples before throwing, if one of the two handlers
 /// succeeded and the other one threw, or if the app was terminated before the anchor was persisted),
 /// your handlers should be idempotent, e.g., by using the samples' `uuid` to deduplicate.
+///
+/// The query anchor is not included in device backups. After restoring a backup to a new device, samples that were already delivered
+/// on the old device may therefore be delivered again.
 ///
 /// Implementations that do not throw remain valid; in that case every delivered batch is considered to be successfully handled.
 ///

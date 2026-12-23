@@ -200,7 +200,7 @@ struct AnchorAdvancementTests {
         }
         await standard.waitForSuspendedBatch()
         // ... when the app resets the sample collection.
-        await healthKit.resetSampleCollection(for: sampleType)
+        try await healthKit.resetSampleCollection(for: sampleType)
         #expect(try healthKit.queryAnchors.load(for: sampleType) == nil)
 
         // the batch then finishes.
