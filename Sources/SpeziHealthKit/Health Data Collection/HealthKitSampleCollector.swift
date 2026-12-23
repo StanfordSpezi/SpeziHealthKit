@@ -57,7 +57,7 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
     
     private enum QueryVariant {
         case anchorQuery(Task<Void, Never>)
-        case backgroundDelivery(HKHealthStore.BackgroundObserverQueryInvalidator)
+        case backgroundDelivery(BackgroundDeliveryObservation)
     }
     
     let source: Source
@@ -124,56 +124,39 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
         guard !isActive else {
             return
         }
-        let logger = healthKit.logger
         // We need to set this before starting the query: the observer query's initial update can arrive before `startBackgroundDelivery` returns,
         // and would be ignored if we weren't active yet. This update is what re-delivers any changes that weren't handled during a previous launch.
         isActive = true
         isStopped = false
-        do {
-            if deliverySetting.continueInBackground {
-                // set up a background query
-                let queryInvalidator = try await healthStore.startBackgroundDelivery(for: [sampleType.hkSampleType]) { [weak self] result in
-                    guard let self, self.isActive else {
-                        // if the sample collector has been turned off, we don't want to process these.
-                        if case .success((_, let completionHandler)) = result {
-                            completionHandler()
-                        }
-                        return
-                    }
-                    await self.handleBackgroundUpdate(result)
-                }
-                guard isActive else {
-                    // the collector was stopped while we were still setting up the background delivery.
-                    queryInvalidator.invalidate()
-                    healthStore.disableBackgroundDelivery(for: [sampleType.hkSampleType])
+        if deliverySetting.continueInBackground {
+            // set up a background query
+            let observation = await healthStore.startBackgroundDelivery(for: [sampleType.hkSampleType]) { [weak self] result in
+                guard let self, self.isActive else {
+                    // if the sample collector has been turned off, we don't want to process these.
                     return
                 }
-                queryVariant = .backgroundDelivery(queryInvalidator)
-            } else {
-                // set up a non-background query
-                startAnchoredContinuousObjectQuery()
+                await self.handleBackgroundUpdate(result)
             }
-        } catch {
-            isActive = false
-            logger.error("Could not Process HealthKit data collection: \(error.localizedDescription)")
+            guard isActive else {
+                // the collector was stopped while we were still setting up the background delivery.
+                await observation.stop()
+                return
+            }
+            queryVariant = .backgroundDelivery(observation)
+        } else {
+            // set up a non-background query
+            startAnchoredContinuousObjectQuery()
         }
     }
     
     
     @MainActor
-    private func handleBackgroundUpdate(
-        _ result: Result<(sampleTypes: Set<HKSampleType>, completionHandler: HKObserverQueryCompletionHandler), any Error>
-    ) async {
+    private func handleBackgroundUpdate(_ result: Result<Set<HKSampleType>, any Error>) async {
         let logger = healthKit.logger
         switch result {
         case .failure(let error):
             logger.error("Error in background delivery: \(error)")
-        case let .success((sampleTypes, completionHandler)):
-            defer {
-                // Inform to HealthKit that the data has been processed:
-                // https://developer.apple.com/documentation/healthkit/hkobserverquerycompletionhandler
-                completionHandler()
-            }
+        case .success(let sampleTypes):
             guard !sampleTypes.isEmpty else {
                 return
             }
@@ -209,9 +192,8 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
             break
         case .anchorQuery(let task):
             task.cancel()
-        case .backgroundDelivery(let invalidator):
-            invalidator.invalidate()
-            healthStore.disableBackgroundDelivery(for: [sampleType.hkSampleType])
+        case .backgroundDelivery(let observation):
+            await observation.stop()
         }
     }
 
