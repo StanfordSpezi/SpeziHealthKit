@@ -96,7 +96,12 @@ public struct CollectSamples<Sample: _HKSampleWithSampleType>: HealthKitConfigur
                 components.setValue(0, for: .second)
                 components.setValue(0, for: .nanosecond)
                 let defaultQueryDate = cal.date(from: components) ?? .now
-                healthKit.sampleCollectionStartDates[sampleType] = defaultQueryDate
+                do {
+                    try healthKit.sampleCollectionStartDates.store(defaultQueryDate, for: sampleType)
+                } catch {
+                    // We can still collect samples during this launch; the next launch will then use a new start date.
+                    healthKit.logger.error("Unable to persist sample collection start date for \(sampleType.hkSampleType): \(error)")
+                }
                 timeRange = .init(defaultQueryDate...)
             }
         case .startingAt(let date):

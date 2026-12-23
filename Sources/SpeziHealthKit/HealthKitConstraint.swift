@@ -46,7 +46,8 @@ public import Spezi
 /// If your standard is unable to store a batch (e.g., because of a network or disk error), throw an error from the handler.
 /// The batch is then treated as not stored, the anchor is not advanced, and the same changes will be delivered again later:
 /// - for foreground collection, the collection is restarted from the last persisted anchor after a backoff delay;
-/// - for background collection, the changes are delivered again with the next background update or app launch.
+/// - for background collection, the changes are delivered again after a backoff delay while the app is running,
+///   and otherwise with the next background update or app launch.
 ///
 /// Since a batch may be delivered more than once (e.g., if a handler stored some of the samples before throwing, if one of the two handlers
 /// succeeded and the other one threw, or if the app was terminated before the anchor was persisted),

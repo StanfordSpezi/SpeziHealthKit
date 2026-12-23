@@ -128,18 +128,5 @@ struct SampleTypeScopedLocalStorage<Value: SendableMetatype> {
             return false
         }
     }
-    
-    /// Error-swallowing convenience accessor.
-    ///
-    /// - Important: Do not use this for values where a failed read or write needs to be detected (e.g., query anchors);
-    ///     use ``load(for:)`` and ``store(_:for:)`` instead.
-    subscript(sampleType: SampleType<some Any>) -> Value? {
-        get {
-            try? load(for: sampleType)
-        }
-        nonmutating set {
-            try? store(newValue, for: sampleType)
-        }
-    }
 }
 #endif

@@ -498,7 +498,11 @@ extension HealthKit {
             } catch {
                 logger.error("Failed to reset query anchor for \(sampleType.hkSampleType): \(error)")
             }
-            sampleCollectionStartDates[sampleType] = nil
+            do {
+                try sampleCollectionStartDates.store(nil, for: sampleType)
+            } catch {
+                logger.error("Failed to reset sample collection start date for \(sampleType.hkSampleType): \(error)")
+            }
         }
         // we need to also stop the sample collector (and in fact we need to do so before resetting the query anchor and the start date),
         // since otherwise (were we to just reset the anchor and start date), the collection would continue to run and the next

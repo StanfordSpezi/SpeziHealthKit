@@ -41,6 +41,61 @@ struct RetryBackoff {
 }
 
 
+/// Repeats a failed operation, with a backoff delay before each attempt, until it succeeds or is cancelled.
+@MainActor
+final class RetryScheduler {
+    private let initialBackoff: RetryBackoff
+    private let operation: @MainActor () async throws -> Void
+    private var task: Task<Void, Never>?
+    /// Whether there was a failure that isn't yet covered by a subsequently started attempt.
+    private var needsRetry = false
+    
+    init(backoff: RetryBackoff = RetryBackoff(), operation: @escaping @MainActor () async throws -> Void) {
+        self.initialBackoff = backoff
+        self.operation = operation
+    }
+    
+    /// Requests that the operation be retried.
+    ///
+    /// Requests made while a retry is already pending are coalesced into it.
+    /// A request made while an attempt is running results in a further attempt, even if the running one succeeds.
+    func schedule() {
+        needsRetry = true
+        guard task == nil else {
+            return
+        }
+        task = Task {
+            var backoff = initialBackoff
+            while needsRetry {
+                do {
+                    try await Task.sleep(for: backoff.nextDelay())
+                } catch {
+                    return // cancelled
+                }
+                needsRetry = false
+                do {
+                    try await operation()
+                } catch where !Task.isCancelled {
+                    needsRetry = true
+                } catch {}
+                guard !Task.isCancelled else {
+                    // `cancel()` already reset our state, and a new task might have been scheduled since.
+                    return
+                }
+            }
+            task = nil
+        }
+    }
+    
+    /// Cancels any pending retry.
+    func cancel() {
+        task?.cancel()
+        task = nil
+        needsRetry = false
+    }
+}
+
+
 final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDataCollector {
     /// How this ``HealthKitSampleCollector`` was created, i.e. what it was created for.
     ///
@@ -59,6 +114,7 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
         case anchorAdvanced
         /// The standard handled the batch, but the persisted anchor was changed by someone else while the batch was being handled
         /// (e.g., the sample collection was reset, or an overlapping query for the same sample type advanced it),
+        /// or the collector was stopped in the meantime,
         /// so the batch's new anchor was not persisted.
         case superseded
     }
@@ -83,7 +139,21 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
     private let predicate: NSPredicate?
     let deliverySetting: HealthDataCollectorDeliverySetting
     @MainActor private(set) var isActive = false
+    /// Whether the collector was stopped, and not started again since. In this case, batches that are still being handled must not advance the anchor.
+    @MainActor private var isStopped = false
     private var queryVariant: QueryVariant?
+    /// Re-runs the query after a failed background update, so that the samples aren't held back until the next HealthKit change or app launch.
+    @MainActor private lazy var backgroundRetries = RetryScheduler { [weak self] in
+        guard let self, self.isActive else {
+            return
+        }
+        do {
+            try await self.anchoredSingleObjectQuery()
+        } catch {
+            self.healthKit.logger.error("Retrying background update for \(self.sampleType.hkSampleType) failed: \(error)")
+            throw error
+        }
+    }
     
     /// The last successfully-processed query anchor, as persisted in the ``HealthKit-swift.class`` module's anchor storage.
     ///
@@ -122,47 +192,71 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
             return
         }
         let logger = healthKit.logger
+        // We need to set this before starting the query: the observer query's initial update can arrive before `startBackgroundDelivery` returns,
+        // and would be ignored if we weren't active yet. This update is what re-delivers any changes that weren't handled during a previous launch.
+        isActive = true
+        isStopped = false
         do {
             if deliverySetting.continueInBackground {
                 // set up a background query
                 let queryInvalidator = try await healthStore.startBackgroundDelivery(for: [sampleType.hkSampleType]) { [weak self] result in
                     guard let self, self.isActive else {
                         // if the sample collector has been turned off, we don't want to process these.
-                        return
-                    }
-                    switch result {
-                    case .failure(let error):
-                        logger.error("Error in background delivery: \(error)")
-                    case let .success((sampleTypes, completionHandler)):
-                        defer {
-                            // Inform to HealthKit that the data has been processed:
-                            // https://developer.apple.com/documentation/healthkit/hkobserverquerycompletionhandler
+                        if case .success((_, let completionHandler)) = result {
                             completionHandler()
                         }
-                        guard !sampleTypes.isEmpty else {
-                            return
-                        }
-                        let expectedSampleTypes = self.sampleType.effectiveSampleTypesForAuthentication.compactMapIntoSet { $0.hkSampleType }
-                        guard !sampleTypes.isDisjoint(with: expectedSampleTypes) else {
-                            logger.warning("Received Observation query types (\(sampleTypes)) are not corresponding to the CollectSamples type \(self.sampleType.hkSampleType)")
-                            return
-                        }
-                        do {
-                            try await self.anchoredSingleObjectQuery()
-                        } catch {
-                            logger.error("Could not query samples in a background update for \(self.sampleType.hkSampleType): \(error)")
-                        }
+                        return
                     }
+                    await self.handleBackgroundUpdate(result)
                 }
-                isActive = true
+                guard isActive else {
+                    // the collector was stopped while we were still setting up the background delivery.
+                    queryInvalidator.invalidate()
+                    healthStore.disableBackgroundDelivery(for: [sampleType.hkSampleType])
+                    return
+                }
                 queryVariant = .backgroundDelivery(queryInvalidator)
             } else {
                 // set up a non-background query
-                isActive = true
                 startAnchoredContinuousObjectQuery()
             }
         } catch {
+            isActive = false
             logger.error("Could not Process HealthKit data collection: \(error.localizedDescription)")
+        }
+    }
+    
+    
+    @MainActor
+    private func handleBackgroundUpdate(
+        _ result: Result<(sampleTypes: Set<HKSampleType>, completionHandler: HKObserverQueryCompletionHandler), any Error>
+    ) async {
+        let logger = healthKit.logger
+        switch result {
+        case .failure(let error):
+            logger.error("Error in background delivery: \(error)")
+        case let .success((sampleTypes, completionHandler)):
+            defer {
+                // Inform to HealthKit that the data has been processed:
+                // https://developer.apple.com/documentation/healthkit/hkobserverquerycompletionhandler
+                completionHandler()
+            }
+            guard !sampleTypes.isEmpty else {
+                return
+            }
+            let expectedSampleTypes = sampleType.effectiveSampleTypesForAuthentication.compactMapIntoSet { $0.hkSampleType }
+            guard !sampleTypes.isDisjoint(with: expectedSampleTypes) else {
+                logger.warning("Received Observation query types (\(sampleTypes)) are not corresponding to the CollectSamples type \(self.sampleType.hkSampleType)")
+                return
+            }
+            do {
+                try await anchoredSingleObjectQuery()
+            } catch {
+                logger.error("Could not query samples in a background update for \(self.sampleType.hkSampleType): \(error)")
+                if isActive {
+                    backgroundRetries.schedule()
+                }
+            }
         }
     }
     
@@ -173,6 +267,8 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
             return
         }
         isActive = false
+        isStopped = true
+        backgroundRetries.cancel()
         switch exchange(&queryVariant, with: nil) {
         case nil:
             break
@@ -189,6 +285,7 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
     ///
     /// If the standard fails to handle the changes, the anchor is not advanced and this function throws;
     /// the changes will be delivered again the next time this function is called.
+    /// It is the caller's responsibility to schedule a retry.
     @MainActor
     private func anchoredSingleObjectQuery() async throws {
         let previousAnchor = try persistedAnchor
@@ -286,6 +383,8 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
     /// If the persisted anchor was changed while the standard was handling the batch (e.g., because the sample collection was reset,
     /// or because an overlapping query for the same sample type already advanced it), the batch is superseded and `newAnchor` is not persisted;
     /// otherwise, a stale batch could undo a reset or move the anchor backwards.
+    /// The same applies if the collector was stopped in the meantime. This covers a reset during a sample type's very first batch,
+    /// which the anchor comparison can't detect, since there is no stored anchor before or after the reset.
     /// The batch's samples have already been handed to the standard in that case, which is fine given the at-least-once delivery semantics.
     ///
     /// - parameter previousAnchor: The anchor the batch was queried from.
@@ -307,6 +406,14 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
         }
         if !added.isEmpty {
             try await standard.handleNewSamples(added, ofType: sampleType)
+        }
+        // `resetSampleCollection(for:)` stops the collector before it clears the anchor. Since there is no suspension point
+        // between this check and the write, and both happen on the main actor, a reset can't slip in between.
+        guard !isStopped else {
+            healthKit.logger.notice(
+                "Not advancing query anchor for \(self.sampleType.hkSampleType): the collector was stopped while the batch was being handled."
+            )
+            return .superseded
         }
         let didStore = try healthKit.queryAnchors.compareAndStore(newAnchor, for: sampleType) { currentAnchor in
             // no stored anchor is equivalent to an empty anchor (see `persistedAnchor`).

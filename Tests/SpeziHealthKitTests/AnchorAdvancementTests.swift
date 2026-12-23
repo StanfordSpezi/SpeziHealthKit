@@ -206,6 +206,41 @@ struct AnchorAdvancementTests {
         #expect(try healthKit.queryAnchors.load(for: sampleType) == nil)
     }
 
+    @Test("A reset during the very first batch, when there is no stored anchor yet, is not undone")
+    func staleFirstBatchDoesNotUndoReset() async throws {
+        let standard = SuspendingStandard()
+        let healthKit = HealthKit()
+        withDependencyResolution(standard: standard) {
+            healthKit
+        }
+        let sampleType = SampleType.stepCount
+        try healthKit.queryAnchors.store(nil, for: sampleType)
+        defer {
+            try? healthKit.queryAnchors.store(nil, for: sampleType)
+        }
+        let collector = makeCollector(healthKit: healthKit, standard: standard, sampleType: sampleType)
+        await collector.startDataCollection()
+        #expect(collector.isActive)
+
+        await standard.suspendNext()
+        let batch = Task { @MainActor in
+            try await collector.processQueryResult(
+                added: makeSamples(count: 3),
+                deleted: [],
+                previousAnchor: QueryAnchor(),
+                newAnchor: QueryAnchor(HKQueryAnchor(fromValue: 20))
+            )
+        }
+        await standard.waitForSuspendedBatch()
+        // this is what `resetSampleCollection(for:)` does for a registered collector.
+        await collector.stopDataCollection()
+        try healthKit.queryAnchors.store(nil, for: sampleType)
+
+        await standard.resumeSuspendedBatch()
+        #expect(try await batch.value == .superseded)
+        #expect(try healthKit.queryAnchors.load(for: sampleType) == nil)
+    }
+
     @Test("An older overlapping batch that finishes last does not move the anchor backwards")
     func overlappingBatchesDoNotMoveAnchorBackwards() async throws {
         let standard = SuspendingStandard()
@@ -247,6 +282,61 @@ struct AnchorAdvancementTests {
         #expect(try await olderBatch.value == .superseded)
         #expect(await standard.handledBatches.count == 2)
         #expect(try healthKit.queryAnchors.load(for: sampleType) == newerBatchAnchor)
+    }
+
+    @Test("Failed operations are retried until they succeed", .timeLimit(.minutes(1)))
+    func retrySchedulerRetriesUntilSuccess() async throws {
+        struct Failure: Error {}
+        let (attempts, continuation) = AsyncStream.makeStream(of: Int.self)
+        var numAttempts = 0
+        let scheduler = RetryScheduler(backoff: .init(initialDelay: .milliseconds(1), maxDelay: .milliseconds(5))) {
+            numAttempts += 1
+            continuation.yield(numAttempts)
+            if numAttempts < 3 {
+                throw Failure()
+            }
+        }
+        // requests made while a retry is pending are coalesced.
+        scheduler.schedule()
+        scheduler.schedule()
+        for await attempt in attempts where attempt == 3 { break }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(numAttempts == 3)
+
+        // the scheduler can be used again after it succeeded.
+        scheduler.schedule()
+        for await attempt in attempts where attempt == 4 { break }
+        #expect(numAttempts == 4)
+    }
+
+    @Test("A retry requested while an attempt is running leads to another attempt", .timeLimit(.minutes(1)))
+    func retrySchedulerRequestDuringAttempt() async throws {
+        let (attempts, continuation) = AsyncStream.makeStream(of: Int.self)
+        var numAttempts = 0
+        var scheduler: RetryScheduler?
+        scheduler = RetryScheduler(backoff: .init(initialDelay: .milliseconds(1), maxDelay: .milliseconds(5))) {
+            numAttempts += 1
+            if numAttempts == 1 {
+                scheduler?.schedule()
+            }
+            continuation.yield(numAttempts)
+        }
+        scheduler?.schedule()
+        for await attempt in attempts where attempt == 2 { break }
+        #expect(numAttempts == 2)
+        scheduler = nil
+    }
+
+    @Test("Cancelling prevents pending retries")
+    func retrySchedulerCancel() async throws {
+        var numAttempts = 0
+        let scheduler = RetryScheduler(backoff: .init(initialDelay: .milliseconds(50), maxDelay: .milliseconds(50))) {
+            numAttempts += 1
+        }
+        scheduler.schedule()
+        scheduler.cancel()
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(numAttempts == 0)
     }
 
     @Test("Retry backoff is exponential, bounded, and resettable")
