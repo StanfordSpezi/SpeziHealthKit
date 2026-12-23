@@ -469,7 +469,9 @@ extension HealthKit {
         SampleTypeScopedLocalStorage(
             localStorage: localStorage,
             storageKeyPrefix: "edu.stanford.Spezi.SpeziHealthKit.queryAnchors",
-            storageSetting: .unencrypted(excludeFromBackup: false)
+            // An anchor states that everything before it was already delivered to the standard. If it were restored to a device
+            // on which the data stored by the standard is missing, these samples would never be delivered again.
+            storageSetting: .unencrypted(excludeFromBackup: true)
         )
     }
     
@@ -488,25 +490,29 @@ extension HealthKit {
     /// its behaviour will be as if it were being registered for the first time.
     ///
     /// - Note: Calling this function will stop currently-active sample collection for the specified `sampleType`.
+    ///
+    /// - throws: If the persisted state could not be removed. The sample collection is stopped in this case, but might, if it is registered again,
+    ///     continue from where it left off instead of starting over. You can call this function again to retry the reset.
     @MainActor
-    public func resetSampleCollection<Sample>(for sampleType: SampleType<Sample>) async {
-        defer {
-            queryAnchors[sampleType] = nil
-            sampleCollectionStartDates[sampleType] = nil
-        }
+    public func resetSampleCollection<Sample>(for sampleType: SampleType<Sample>) async throws {
         // we need to also stop the sample collector (and in fact we need to do so before resetting the query anchor and the start date),
         // since otherwise (were we to just reset the anchor and start date), the collection would continue to run and the next
         // query update would end up restoring the just-reset anchor.
-        for (idx, collector) in registeredDataCollectors.enumerated().reversed() {
-            guard let collector = collector as? HealthKitSampleCollector<Sample>,
-                  collector.source == .collectSamples,
-                  collector.typeErasedSampleType == sampleType else {
-                continue
+        let collectorIdx = registeredDataCollectors.lastIndex { collector in
+            guard let collector = collector as? HealthKitSampleCollector<Sample> else {
+                return false
             }
-            await collector.stopDataCollection()
-            registeredDataCollectors.remove(at: idx)
-            return
+            return collector.source == .collectSamples && collector.typeErasedSampleType == sampleType
         }
+        if let collectorIdx {
+            // we remove the collector before stopping it, since the index might no longer be valid after the suspension.
+            let collector = registeredDataCollectors.remove(at: collectorIdx)
+            await collector.stopDataCollection()
+        }
+        // this takes the same per-sample-type lock as the collector's conditional anchor write,
+        // so a batch that is still being handled can't interleave with the reset, and won't restore its anchor afterwards.
+        try queryAnchors.store(nil, for: sampleType)
+        try sampleCollectionStartDates.store(nil, for: sampleType)
     }
     
     /// Adds a new ``CollectSamples`` definition to the module.
