@@ -11,92 +11,23 @@
 import HealthKit
 import OSLog
 import Spezi
+import SpeziFoundation
 import SwiftUI
 
 
-/// Exponential backoff used when restarting a failed sample collection query.
-struct RetryBackoff {
-    let initialDelay: Duration
-    let maxDelay: Duration
-    private var numAttempts = 0
-    
-    init(initialDelay: Duration = .seconds(5), maxDelay: Duration = .seconds(5 * 60)) {
-        self.initialDelay = initialDelay
-        self.maxDelay = maxDelay
-    }
-    
-    /// Returns the delay to wait before the next attempt, and increments the attempt counter.
-    mutating func nextDelay() -> Duration {
-        defer {
-            numAttempts += 1
-        }
-        // cap the exponent to avoid overflowing; the result is clamped to `maxDelay` anyway.
-        return min(initialDelay * (1 << min(numAttempts, 16)), maxDelay)
-    }
-    
-    /// Resets the backoff, e.g. after a successful attempt.
-    mutating func reset() {
-        numAttempts = 0
-    }
-}
-
-
-/// Repeats a failed operation, with a backoff delay before each attempt, until it succeeds or is cancelled.
-@MainActor
-final class RetryScheduler {
-    private let initialBackoff: RetryBackoff
-    private let operation: @MainActor () async throws -> Void
-    private var task: Task<Void, Never>?
-    /// Whether there was a failure that isn't yet covered by a subsequently started attempt.
-    private var needsRetry = false
-    
-    init(backoff: RetryBackoff = RetryBackoff(), operation: @escaping @MainActor () async throws -> Void) {
-        self.initialBackoff = backoff
-        self.operation = operation
-    }
-    
-    /// Requests that the operation be retried.
-    ///
-    /// Requests made while a retry is already pending are coalesced into it.
-    /// A request made while an attempt is running results in a further attempt, even if the running one succeeds.
-    func schedule() {
-        needsRetry = true
-        guard task == nil else {
-            return
-        }
-        task = Task {
-            var backoff = initialBackoff
-            while needsRetry {
-                do {
-                    try await Task.sleep(for: backoff.nextDelay())
-                } catch {
-                    return // cancelled
-                }
-                needsRetry = false
-                do {
-                    try await operation()
-                } catch where !Task.isCancelled {
-                    needsRetry = true
-                } catch {}
-                guard !Task.isCancelled else {
-                    // `cancel()` already reset our state, and a new task might have been scheduled since.
-                    return
-                }
-            }
-            task = nil
-        }
-    }
-    
-    /// Cancels any pending retry.
-    func cancel() {
-        task?.cancel()
-        task = nil
-        needsRetry = false
-    }
-}
+/// The maximum number of objects the ``HealthKitSampleCollector`` fetches, and hands to the standard, at once when catching up on pending changes.
+private let healthKitSampleCollectorPageSize = 10_000
 
 
 final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDataCollector {
+    /// A limited set of changes, fetched from the HealthKit database.
+    struct Page {
+        let added: [Sample]
+        let deleted: [HKDeletedObject]
+        /// The position in the HealthKit database up to which this page contains all changes.
+        let newAnchor: QueryAnchor
+    }
+    
     /// How this ``HealthKitSampleCollector`` was created, i.e. what it was created for.
     ///
     /// The reason why this type exists is that in the case of the ``CollectSamples`` API specifically,
@@ -142,13 +73,15 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
     /// Whether the collector was stopped, and not started again since. In this case, batches that are still being handled must not advance the anchor.
     @MainActor private var isStopped = false
     private var queryVariant: QueryVariant?
+    /// Ensures that only one run at a time pages through the pending changes, so that overlapping background updates don't deliver the same samples twice.
+    private let pagingSemaphore = AsyncSemaphore(value: 1)
     /// Re-runs the query after a failed background update, so that the samples aren't held back until the next HealthKit change or app launch.
     @MainActor private lazy var backgroundRetries = RetryScheduler { [weak self] in
         guard let self, self.isActive else {
             return
         }
         do {
-            try await self.anchoredSingleObjectQuery()
+            try await self.deliverPendingChanges()
         } catch {
             self.healthKit.logger.error("Retrying background update for \(self.sampleType.hkSampleType) failed: \(error)")
             throw error
@@ -250,7 +183,9 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
                 return
             }
             do {
-                try await anchoredSingleObjectQuery()
+                try await deliverPendingChanges()
+            } catch is CancellationError {
+                return // the collector was stopped
             } catch {
                 logger.error("Could not query samples in a background update for \(self.sampleType.hkSampleType): \(error)")
                 if isActive {
@@ -281,27 +216,9 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
     }
 
 
-    /// Fetches all changes since the last persisted anchor, and hands them to the standard.
-    ///
-    /// If the standard fails to handle the changes, the anchor is not advanced and this function throws;
-    /// the changes will be delivered again the next time this function is called.
-    /// It is the caller's responsibility to schedule a retry.
-    @MainActor
-    private func anchoredSingleObjectQuery() async throws {
-        let previousAnchor = try persistedAnchor
-        var anchor = previousAnchor
-        nonisolated(unsafe) let predicate = self.predicate
-        let (added, deleted) = try await healthKit.query(
-            sampleType,
-            timeRange: timeRange,
-            anchor: &anchor,
-            predicate: predicate
-        )
-        try await processQueryResult(added: added, deleted: deleted, previousAnchor: previousAnchor, newAnchor: anchor)
-    }
-
-    
     /// Starts a long-running anchored object query, which delivers all changes since the last persisted anchor, and then continues to deliver new changes.
+    ///
+    /// Changes that already exist when the query is started are delivered in pages first, since the long-running query would deliver them as a single batch.
     ///
     /// The results stream of a long-running anchored object query cannot re-deliver a batch.
     /// Therefore, if processing a batch fails, we stop the query and, after a backoff delay,
@@ -344,6 +261,7 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
     
     @MainActor
     private func runAnchoredContinuousObjectQuery(onBatchProcessed: () -> Void) async throws -> ContinuousQueryOutcome {
+        try await deliverPendingChanges(onPageProcessed: onBatchProcessed)
         var currentAnchor = try persistedAnchor
         let samplePredicate = sampleType._makeSamplePredicate(
             filter: NSCompoundPredicate(andPredicateWithSubpredicates: [timeRange.predicate, predicate].compactMap(\.self))
@@ -426,6 +344,74 @@ final class HealthKitSampleCollector<Sample: _HKSampleWithSampleType>: HealthDat
             return .superseded
         }
         return .anchorAdvanced
+    }
+}
+
+
+// MARK: Paging
+
+extension HealthKitSampleCollector {
+    /// Fetches all changes since the last persisted anchor, page by page, and hands them to the standard.
+    ///
+    /// If the standard fails to handle a page, the anchor remains at the end of the last successfully handled page, and this function throws;
+    /// the remaining changes will be delivered the next time this function is called.
+    /// It is the caller's responsibility to schedule a retry.
+    @MainActor
+    private func deliverPendingChanges(onPageProcessed: () -> Void = {}) async throws {
+        try await deliverPendingChanges(onPageProcessed: onPageProcessed) { anchor in
+            var anchor = anchor
+            nonisolated(unsafe) let predicate = self.predicate
+            let (added, deleted) = try await self.healthKit.query(
+                self.sampleType,
+                timeRange: self.timeRange,
+                anchor: &anchor,
+                limit: healthKitSampleCollectorPageSize,
+                predicate: predicate
+            )
+            return Page(added: added, deleted: deleted, newAnchor: anchor)
+        }
+    }
+    
+    /// Repeatedly fetches and processes pages, starting at the last persisted anchor, until an empty page indicates that there are no further changes.
+    ///
+    /// The anchor is persisted after every page, so a failure or app termination only causes the current page to be delivered again.
+    /// - parameter onPageProcessed: Called after every page that was successfully handled.
+    /// - parameter fetchPage: Fetches the page that follows the specified anchor.
+    /// - throws: `CancellationError` if the collector was stopped or the task was cancelled; otherwise any error from fetching or processing a page.
+    @MainActor
+    func deliverPendingChanges(
+        onPageProcessed: () -> Void = {},
+        fetchPage: @MainActor (QueryAnchor) async throws -> Page
+    ) async throws {
+        try await pagingSemaphore.waitCheckingCancellation()
+        defer {
+            pagingSemaphore.signal()
+        }
+        while true {
+            try checkNotStopped()
+            // We read the anchor from the storage for every page. If a page was superseded, we thereby continue from the now-current anchor.
+            let previousAnchor = try persistedAnchor
+            let page = try await fetchPage(previousAnchor)
+            try checkNotStopped()
+            try await processQueryResult(
+                added: page.added,
+                deleted: page.deleted,
+                previousAnchor: previousAnchor,
+                newAnchor: page.newAnchor
+            )
+            onPageProcessed()
+            if page.added.isEmpty && page.deleted.isEmpty {
+                return
+            }
+        }
+    }
+    
+    @MainActor
+    private func checkNotStopped() throws {
+        try Task.checkCancellation()
+        if isStopped {
+            throw CancellationError()
+        }
     }
 }
 

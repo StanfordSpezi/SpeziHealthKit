@@ -27,6 +27,11 @@ private actor FlakyStorageStandard: Standard, HealthKitConstraint {
         self.remainingFailures = numFailures
     }
 
+    /// Makes the next batch fail.
+    func failNext() {
+        remainingFailures += 1
+    }
+
     func handleNewSamples<Sample>(
         _ addedSamples: some Collection<Sample> & Sendable,
         ofType sampleType: SampleType<Sample>
@@ -283,72 +288,124 @@ struct AnchorAdvancementTests {
         #expect(await standard.handledBatches.count == 2)
         #expect(try healthKit.queryAnchors.load(for: sampleType) == newerBatchAnchor)
     }
+}
 
-    @Test("Failed operations are retried until they succeed", .timeLimit(.minutes(1)))
-    func retrySchedulerRetriesUntilSuccess() async throws {
-        struct Failure: Error {}
-        let (attempts, continuation) = AsyncStream.makeStream(of: Int.self)
-        var numAttempts = 0
-        let scheduler = RetryScheduler(backoff: .init(initialDelay: .milliseconds(1), maxDelay: .milliseconds(5))) {
-            numAttempts += 1
-            continuation.yield(numAttempts)
-            if numAttempts < 3 {
-                throw Failure()
+
+// MARK: Paging
+
+extension AnchorAdvancementTests {
+    /// Simulates a HealthKit database in which every sample advances the anchor by 1.
+    private func fetchPage(
+        of samples: [HKQuantitySample],
+        after anchor: QueryAnchor,
+        limit: Int
+    ) -> HealthKitSampleCollector<HKQuantitySample>.Page {
+        let offsets = (0...samples.count).map { $0 == 0 ? QueryAnchor() : QueryAnchor(HKQueryAnchor(fromValue: $0)) }
+        let start = offsets.firstIndex { $0.representsSamePosition(as: anchor) } ?? 0
+        let end = min(start + limit, samples.count)
+        return .init(added: Array(samples[start..<end]), deleted: [], newAnchor: offsets[end])
+    }
+
+    @Test("Pending changes are delivered in pages, and a failure only re-delivers the failed page")
+    func pagingResumesAtFailedPage() async throws {
+        let standard = FlakyStorageStandard(numFailures: 0)
+        let healthKit = HealthKit()
+        withDependencyResolution(standard: standard) {
+            healthKit
+        }
+        let sampleType = SampleType.stepCount
+        try healthKit.queryAnchors.store(nil, for: sampleType)
+        defer {
+            try? healthKit.queryAnchors.store(nil, for: sampleType)
+        }
+        let collector = makeCollector(healthKit: healthKit, standard: standard, sampleType: sampleType)
+        let samples = makeSamples(count: 5)
+        var numFetches = 0
+
+        await #expect(throws: FlakyStorageStandard.StorageError.self) {
+            try await collector.deliverPendingChanges { anchor in
+                numFetches += 1
+                if numFetches == 2 {
+                    await standard.failNext()
+                }
+                return fetchPage(of: samples, after: anchor, limit: 2)
             }
         }
-        // requests made while a retry is pending are coalesced.
-        scheduler.schedule()
-        scheduler.schedule()
-        for await attempt in attempts where attempt == 3 { break }
+        // the first page was stored, and its anchor persisted.
+        #expect(await standard.storedSampleIds == samples.prefix(2).map(\.uuid))
+        #expect(try collector.persistedAnchor == QueryAnchor(HKQueryAnchor(fromValue: 2)))
+
+        numFetches = 2
+        try await collector.deliverPendingChanges { anchor in
+            numFetches += 1
+            return fetchPage(of: samples, after: anchor, limit: 2)
+        }
+        // every sample was stored exactly once: 2 further pages, and an empty one.
+        #expect(await standard.storedSampleIds == samples.map(\.uuid))
+        #expect(numFetches == 5)
+        #expect(try collector.persistedAnchor == QueryAnchor(HKQueryAnchor(fromValue: 5)))
+    }
+
+    @Test("Overlapping runs don't deliver the same samples twice", .timeLimit(.minutes(1)))
+    func overlappingPagingRunsAreSerialized() async throws {
+        let standard = SuspendingStandard()
+        let healthKit = HealthKit()
+        withDependencyResolution(standard: standard) {
+            healthKit
+        }
+        let sampleType = SampleType.stepCount
+        try healthKit.queryAnchors.store(nil, for: sampleType)
+        defer {
+            try? healthKit.queryAnchors.store(nil, for: sampleType)
+        }
+        let collector = makeCollector(healthKit: healthKit, standard: standard, sampleType: sampleType)
+        let samples = makeSamples(count: 3)
+
+        await standard.suspendNext()
+        let first = Task { @MainActor in
+            try await collector.deliverPendingChanges { fetchPage(of: samples, after: $0, limit: 2) }
+        }
+        await standard.waitForSuspendedBatch()
+        let second = Task { @MainActor in
+            try await collector.deliverPendingChanges { fetchPage(of: samples, after: $0, limit: 2) }
+        }
+        // give the second run a chance to (incorrectly) start fetching.
         try await Task.sleep(for: .milliseconds(100))
-        #expect(numAttempts == 3)
-
-        // the scheduler can be used again after it succeeded.
-        scheduler.schedule()
-        for await attempt in attempts where attempt == 4 { break }
-        #expect(numAttempts == 4)
+        await standard.resumeSuspendedBatch()
+        try await first.value
+        try await second.value
+        #expect(await standard.handledBatches == [samples.prefix(2).map(\.uuid), samples.suffix(1).map(\.uuid)])
     }
 
-    @Test("A retry requested while an attempt is running leads to another attempt", .timeLimit(.minutes(1)))
-    func retrySchedulerRequestDuringAttempt() async throws {
-        let (attempts, continuation) = AsyncStream.makeStream(of: Int.self)
-        var numAttempts = 0
-        var scheduler: RetryScheduler?
-        scheduler = RetryScheduler(backoff: .init(initialDelay: .milliseconds(1), maxDelay: .milliseconds(5))) {
-            numAttempts += 1
-            if numAttempts == 1 {
-                scheduler?.schedule()
-            }
-            continuation.yield(numAttempts)
+    @Test("Stopping the collector ends paging, and doesn't persist the current page's anchor", .timeLimit(.minutes(1)))
+    func stoppingEndsPaging() async throws {
+        let standard = SuspendingStandard()
+        let healthKit = HealthKit()
+        withDependencyResolution(standard: standard) {
+            healthKit
         }
-        scheduler?.schedule()
-        for await attempt in attempts where attempt == 2 { break }
-        #expect(numAttempts == 2)
-        scheduler = nil
-    }
+        let sampleType = SampleType.stepCount
+        try healthKit.queryAnchors.store(nil, for: sampleType)
+        defer {
+            try? healthKit.queryAnchors.store(nil, for: sampleType)
+        }
+        let collector = makeCollector(healthKit: healthKit, standard: standard, sampleType: sampleType)
+        let samples = makeSamples(count: 5)
 
-    @Test("Cancelling prevents pending retries")
-    func retrySchedulerCancel() async throws {
-        var numAttempts = 0
-        let scheduler = RetryScheduler(backoff: .init(initialDelay: .milliseconds(50), maxDelay: .milliseconds(50))) {
-            numAttempts += 1
+        // Start paging before the collector itself, so that the collector's own query has to wait for us.
+        await standard.suspendNext()
+        let run = Task { @MainActor in
+            try await collector.deliverPendingChanges { fetchPage(of: samples, after: $0, limit: 2) }
         }
-        scheduler.schedule()
-        scheduler.cancel()
-        try await Task.sleep(for: .milliseconds(200))
-        #expect(numAttempts == 0)
-    }
-
-    @Test("Retry backoff is exponential, bounded, and resettable")
-    func retryBackoff() {
-        var backoff = RetryBackoff(initialDelay: .seconds(5), maxDelay: .seconds(60))
-        #expect((0..<6).map { _ in backoff.nextDelay() } == [5, 10, 20, 40, 60, 60].map { Duration.seconds($0) })
-        for _ in 0..<100 {
-            _ = backoff.nextDelay()
+        await standard.waitForSuspendedBatch()
+        await collector.startDataCollection()
+        await collector.stopDataCollection()
+        await standard.resumeSuspendedBatch()
+        await #expect(throws: CancellationError.self) {
+            try await run.value
         }
-        #expect(backoff.nextDelay() == .seconds(60))
-        backoff.reset()
-        #expect(backoff.nextDelay() == .seconds(5))
+        #expect(await standard.handledBatches == [samples.prefix(2).map(\.uuid)])
+        #expect(try healthKit.queryAnchors.load(for: sampleType) == nil)
     }
 }
 

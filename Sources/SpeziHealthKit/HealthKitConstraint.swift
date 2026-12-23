@@ -49,6 +49,10 @@ public import Spezi
 /// - for background collection, the changes are delivered again after a backoff delay while the app is running,
 ///   and otherwise with the next background update or app launch.
 ///
+/// If there are many pending changes (e.g., when first collecting historical data), they are delivered as multiple successive batches,
+/// and the anchor is advanced after each of them. A failure therefore only causes the failed batch, and those after it, to be delivered again.
+/// Do not assume that the first batch contains all existing samples.
+///
 /// Since a batch may be delivered more than once (e.g., if a handler stored some of the samples before throwing, if one of the two handlers
 /// succeeded and the other one threw, or if the app was terminated before the anchor was persisted),
 /// your handlers should be idempotent, e.g., by using the samples' `uuid` to deduplicate.
