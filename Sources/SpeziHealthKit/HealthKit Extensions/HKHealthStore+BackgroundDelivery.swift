@@ -14,37 +14,29 @@ import Spezi
 
 
 extension HKHealthStore {
-    final class BackgroundObserverQueryInvalidator: @unchecked Sendable {
-        private let healthStore: HKHealthStore
-        private weak var query: HKQuery?
-        
-        init(healthStore: HKHealthStore, query: HKQuery) {
-            self.healthStore = healthStore
-            self.query = query
+    // Background delivery is a per-app setting, so it doesn't matter which health store instance we use for it.
+    @MainActor private static let backgroundDeliveryRegistry: BackgroundDeliveryRegistry = {
+        let healthStore = HKHealthStore()
+        return BackgroundDeliveryRegistry { objectType in
+            try await healthStore.enableBackgroundDelivery(for: objectType, frequency: .immediate)
+        } disable: { objectType in
+            try await healthStore.disableBackgroundDelivery(for: objectType)
         }
-        
-        func invalidate() {
-            if let query {
-                healthStore.stop(query)
-            }
-        }
-    }
+    }()
     
-    private static let activeObservationsLock = NSLock()
-    nonisolated(unsafe) private static var activeObservations: [HKObjectType: Int] = [:]
-    
-    @MainActor @discardableResult
+    /// Starts an observer query for the sample types, and enables background delivery for them.
+    ///
+    /// HealthKit is informed that an update was processed once the `updateHandler` returns.
+    @MainActor
     func startBackgroundDelivery(
         for sampleTypes: Set<HKSampleType>,
         withPredicate predicate: NSPredicate? = nil,
-        updateHandler: @escaping @MainActor @Sendable (
-            Result<(sampleTypes: Set<HKSampleType>, completionHandler: HKObserverQueryCompletionHandler), any Error>
-        ) async -> Void
-    ) async throws -> BackgroundObserverQueryInvalidator {
-        let queryDescriptors: [HKQueryDescriptor] = sampleTypes
+        updateHandler: @escaping @MainActor @Sendable (Result<Set<HKSampleType>, any Error>) async -> Void
+    ) async -> BackgroundDeliveryObservation {
+        let observedSampleTypes = Set(sampleTypes
             .flatMap { $0.effectiveObjectTypesForAuthorization }
-            .compactMap { $0 as? HKSampleType }
-            .map { HKQueryDescriptor(sampleType: $0, predicate: predicate) }
+            .compactMap { $0 as? HKSampleType })
+        let queryDescriptors = observedSampleTypes.map { HKQueryDescriptor(sampleType: $0, predicate: predicate) }
         let observerQuery = HKObserverQuery(queryDescriptors: queryDescriptors) { query, sampleTypes, completionHandler, error in
             // From https://developer.apple.com/documentation/healthkit/hkobserverquery/executing_observer_queries
             // "Whenever a matching sample is added to or deleted from the HealthKit store,
@@ -53,73 +45,41 @@ extension HKHealthStore {
             
             // Sadly necessary to enable capture of the `completionHandler` within the `Task`s below (isolation error)
             nonisolated(unsafe) let completionHandler = completionHandler
+            let result: Result<Set<HKSampleType>, any Error>
             if let error {
                 HealthKit.logger.error(
                     """
                     Failed HealthKit background delivery for observer query \(query) on sample types \(String(describing: sampleTypes)) with error: \(error)
                     """
                 )
-                Task { @MainActor in
-                    await updateHandler(.failure(error))
-                    completionHandler()
-                }
-                return
-            }
-            guard let sampleTypes else {
+                result = .failure(error)
+            } else if let sampleTypes {
+                result = .success(sampleTypes)
+            } else {
                 // invalid observer query update (both error and sampleTypes were nil).
-                // There's nothing we can do here, so we just ignore it.
+                // There's nothing we can do here, but we still need to call the completion handler,
+                // since HealthKit otherwise stops delivering background updates to the app after a few attempts.
+                completionHandler()
                 return
             }
             Task { @MainActor in
-                await updateHandler(.success((sampleTypes, completionHandler)))
+                await updateHandler(result)
+                // Inform HealthKit that the data has been processed:
+                // https://developer.apple.com/documentation/healthkit/hkobserverquerycompletionhandler
+                completionHandler()
             }
         }
         self.execute(observerQuery)
-        try await enableBackgroundDelivery(for: queryDescriptors.mapIntoSet(\.sampleType))
-        return .init(healthStore: self, query: observerQuery)
-    }
-    
-    
-    func enableBackgroundDelivery(for objectTypes: Set<HKObjectType>) async throws {
-        var enabledObjectTypes: Set<HKObjectType> = []
-        do {
-            for objectType in objectTypes {
-                try await self.enableBackgroundDelivery(for: objectType, frequency: .immediate)
-                enabledObjectTypes.insert(objectType)
-                Self.activeObservationsLock.withLock {
-                    Self.activeObservations[objectType, default: 0] += 1
-                }
-            }
-        } catch {
-            HealthKit.logger.error("Could not enable HealthKit Backgound access for \(objectTypes): \(error.localizedDescription)")
-            // Revert all changes as enable background delivery for the object types failed.
-            disableBackgroundDelivery(for: enabledObjectTypes)
-        }
-    }
-    
-    
-    func disableBackgroundDelivery(
-        for objectTypes: Set<HKObjectType>
-    ) {
-        Self.activeObservationsLock.withLock {
-            for objectType in objectTypes {
-                if let activeObservation = HKHealthStore.activeObservations[objectType] {
-                    let newActiveObservation = activeObservation - 1
-                    if newActiveObservation <= 0 {
-                        Self.activeObservations[objectType] = nil
-                        Task { @MainActor in
-                            do {
-                                try await self.disableBackgroundDelivery(for: objectType)
-                            } catch {
-                                HealthKit.logger.error("Could not disable HealthKit background delivery for \(objectType): \(error)")
-                            }
-                        }
-                    } else {
-                        Self.activeObservations[objectType] = newActiveObservation
-                    }
-                }
+        let observation = BackgroundDeliveryObservation(
+            objectTypes: Set(observedSampleTypes),
+            registry: Self.backgroundDeliveryRegistry
+        ) { [self, weak observerQuery] in
+            if let observerQuery {
+                self.stop(observerQuery)
             }
         }
+        await observation.start()
+        return observation
     }
 }
 
